@@ -1,6 +1,7 @@
 # Репозиторий публичный: игнорируется всё, кроме явно перечисленных файлов.
 /*
 !/.gitignore
+!/LICENSE
 !/README.md
 !/board.py
 !/board.local.example.json
