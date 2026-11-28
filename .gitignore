@@ -1,0 +1,8 @@
+# Репозиторий публичный: игнорируется всё, кроме явно перечисленных файлов.
+/*
+!/.gitignore
+!/README.md
+!/board.py
+!/board.local.example.json
+!/flow_only.yaml
+!/secrets.example.yaml

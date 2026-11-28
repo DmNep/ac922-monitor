@@ -1,0 +1,4 @@
+{
+  "bmc_ssh": "bmc",
+  "esp_host": "flow-meter.local"
+}

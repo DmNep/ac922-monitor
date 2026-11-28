@@ -1,0 +1,57 @@
+# ESPHome: ТОЛЬКО измерение расхода жидкости (л/мин). Минимальный конфиг.
+# Датчик расхода (типа YF-S201): красный = питание, чёрный = GND, жёлтый = сигнал -> GPIO22.
+# Нужен secrets.yaml (шаблон secrets.example.yaml): Wi-Fi и фиксированный адрес платы.
+
+substitutions:
+  flow_ppl: "450"            # импульсов на литр (калибровка датчика). Меняется только здесь, в файле
+
+esphome:
+  name: flow-meter
+
+esp32:
+  board: esp32dev
+  framework:
+    type: arduino
+
+logger:                      # значения видны и в консоли по USB: esphome logs flow_only.yaml
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  power_save_mode: none      # без энергосбережения: стабильная связь, меньше потерь пакетов
+  manual_ip:                 # фиксированный адрес платы (можно удалить весь блок и использовать DHCP)
+    static_ip: !secret flow_static_ip
+    gateway: !secret flow_gateway
+    subnet: !secret flow_subnet
+    dns1: !secret flow_gateway
+
+ota:
+  - platform: esphome
+
+web_server:                  # http://flow-meter.local/  (или по IP из лога)
+  port: 80
+  version: 3
+
+sensor:
+  - platform: pulse_counter
+    pin:
+      number: GPIO22
+      mode:
+        input: true
+        pullup: true
+    id: flow
+    name: "Flow"
+    unit_of_measurement: "L/min"
+    accuracy_decimals: 2
+    update_interval: 1s
+    filters:
+      - lambda: return x / ${flow_ppl};
+      - sliding_window_moving_average:
+          window_size: 3
+          send_every: 1
+    total:
+      name: "Total volume"
+      unit_of_measurement: "L"
+      accuracy_decimals: 2
+      filters:
+        - lambda: return x / ${flow_ppl};
