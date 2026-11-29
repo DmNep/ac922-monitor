@@ -41,7 +41,18 @@ SSH_HOST = os.environ.get("AC922_BMC_SSH") or LOCAL.get("bmc_ssh") or "bmc"
 # адрес ESP32 с расходомером (прошивка flow_only.yaml)
 ESP_HOST = os.environ.get("ESP_HOST") or LOCAL.get("esp_host") or "flow-meter.local"
 ESP_URL = "http://%s/events" % ESP_HOST
-ESP_NAMES = {"Flow": "Расход"}
+ESP_NAMES = {
+    "WiFi signal": "Сигнал Wi-Fi",
+    "Flow": "Расход",
+    "Radiator in": "Вход радиатора",
+    "Radiator out": "Выход радиатора",
+    "Air": "Воздух",
+    "Fan 1": "Вент. 1",
+    "Fan 2": "Вент. 2",
+    "Fan 3": "Вент. 3",
+    "Fan 4": "Вент. 4",
+    "Fan duty": "ШИМ вент.",
+}
 ESP_SKIP = {"Total volume", "sensor/Total volume"}
 
 # Свои пороги по температурам блоков питания (temp1..temp3), °C.
@@ -388,7 +399,7 @@ let orderKey = "";
 
 function decimals(unit) {
   if (unit === "V" || unit === "A" || unit === "L/min" || unit === "L") return 2;
-  if (unit === "C") return 1;
+  if (unit === "C" || unit === "°C") return 1;
   return 0;
 }
 function fmt(value, unit) {
@@ -511,6 +522,13 @@ function paintLoss(loss) {
   el.textContent = loss == null ? "…" : loss + "%";
   el.style.color = loss == null ? "#8a8a8a" : loss === 0 ? "#3ddc84" : loss < 10 ? "#e6b450" : "#ff7b7b";
 }
+// Цвет уровня Wi-Fi: от -65 дБм зелёный, от -75 жёлтый, хуже красный; без связи серый.
+function paintEspValue(el, s, phase) {
+  el.textContent = fmt(s.value, s.unit);
+  if (s.id !== "sensor/WiFi signal") return;
+  const v = s.value;
+  el.style.color = phase !== "live" || v == null ? "#8a8a8a" : v >= -65 ? "#3ddc84" : v >= -75 ? "#e6b450" : "#ff7b7b";
+}
 function applyEsp(list, phase, loss) {
   const root = document.getElementById("esp");
   const rows = (list || []).filter(s => s.name !== "Объём").slice().sort((a, b) => (a.ord - b.ord) || cmpNat(a.name, b.name));
@@ -527,7 +545,7 @@ function applyEsp(list, phase, loss) {
     lossRow.className = "row";
     const lossName = document.createElement("div");
     lossName.className = "name";
-    lossName.textContent = "Потеря";
+    lossName.textContent = "Потеря пакетов";
     const lossVal = document.createElement("div");
     lossVal.className = "val";
     lossVal.id = "esp-loss";
@@ -550,12 +568,12 @@ function applyEsp(list, phase, loss) {
       row.append(name, val);
       root.appendChild(row);
       espNodes.set(s.id, val);
-      val.textContent = fmt(s.value, s.unit);
+      paintEspValue(val, s, phase);
     }
   } else {
     for (const s of rows) {
       const val = espNodes.get(s.id);
-      if (val) val.textContent = fmt(s.value, s.unit);
+      if (val) paintEspValue(val, s, phase);
     }
   }
   paintLoss(loss);
@@ -617,7 +635,11 @@ esp_phase = "connecting"
 esp_last = 0.0
 esp_pings = []
 stop = threading.Event()
-ESP_ORDER = {"Расход": 0}
+ESP_ORDER = {name: i for i, name in enumerate((
+    "Сигнал Wi-Fi",  # первым: стоит сразу под строкой «Потеря пакетов»
+    "Расход", "Вход радиатора", "Выход радиатора", "Воздух",
+    "Вент. 1", "Вент. 2", "Вент. 3", "Вент. 4", "ШИМ вент.",
+))}
 PING_WINDOW = 20
 
 
