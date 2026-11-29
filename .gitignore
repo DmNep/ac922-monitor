@@ -6,4 +6,5 @@
 !/board.py
 !/board.local.example.json
 !/flow_only.yaml
+!/cooling.yaml
 !/secrets.example.yaml

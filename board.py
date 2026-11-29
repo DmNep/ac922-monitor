@@ -38,7 +38,7 @@ def load_local_settings():
 LOCAL = load_local_settings()
 # имя подключения из ~/.ssh/config (или user@host) для BMC
 SSH_HOST = os.environ.get("AC922_BMC_SSH") or LOCAL.get("bmc_ssh") or "bmc"
-# адрес ESP32 с расходомером (прошивка flow_only.yaml)
+# адрес ESP32 (прошивка cooling.yaml или flow_only.yaml)
 ESP_HOST = os.environ.get("ESP_HOST") or LOCAL.get("esp_host") or "flow-meter.local"
 ESP_URL = "http://%s/events" % ESP_HOST
 ESP_NAMES = {

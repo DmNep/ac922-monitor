@@ -1,0 +1,255 @@
+# ESPHome: контур охлаждения AC922 (конфиг стенда, схема и ограничения в README).
+# Расход + 3 датчика температуры + 4 вентилятора (тахо и общий PWM).
+# Насосом не управляет. Нужен secrets.yaml (Wi-Fi и фиксированный адрес).
+# Управление и тахо с подключёнными вентиляторами ещё не проверялись.
+#
+# Пины: DS18B20 -> D4 (плюс 4,7 кОм к 3,3 В), расход -> D22,
+#       тахо вентиляторов -> D16, D17, D19, D21 (4-й вентилятор: Noctua 24 В),
+#       PWM -> D18 через транзистор 2N3904.
+
+substitutions:
+  flow_ppl: "450"          # импульсов на литр (датчик расхода)
+  fan_t_low: "25"          # °C: до этой температуры вентиляторы на минимуме
+  fan_t_high: "40"         # °C: от этой температуры 100%
+  fan_duty_min: "25"       # %: минимальная скважность
+  fan_min_rpm: "200"       # ниже этого при скважности >35% считаем, что вентилятор стоит
+  # true: PWM через транзистор 2N3904 (как в схеме).
+  # false: ТОЛЬКО если провод PWM идёт прямо с D18. Ошибка здесь переворачивает управление.
+  pwm_inverted: "true"
+
+esphome:
+  name: flow-meter          # то же имя, что в flow_only.yaml (монитор по умолчанию ищет flow-meter.local)
+  on_boot:
+    priority: -100
+    then:
+      - output.set_level:
+          id: fan_pwm
+          level: 100%
+
+esp32:
+  board: esp32dev
+  framework:
+    type: arduino
+
+logger:
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  power_save_mode: none
+  manual_ip:
+    static_ip: !secret flow_static_ip
+    gateway: !secret flow_gateway
+    subnet: !secret flow_subnet
+    dns1: !secret flow_gateway
+
+ota:
+  - platform: esphome
+
+web_server:
+  port: 80
+  version: 3
+
+globals:
+  - id: duty_now
+    type: float
+    initial_value: "1.0"
+
+switch:
+  - platform: template
+    name: "Fan manual mode"      # включён: вентиляторы по ползунку; после перезагрузки всегда выключен
+    id: manual_mode
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+
+number:
+  - platform: template
+    name: "Fan manual duty"      # действует только при включённом ручном режиме
+    id: manual_duty
+    unit_of_measurement: "%"
+    optimistic: true
+    restore_value: false
+    initial_value: 100
+    min_value: 0
+    max_value: 100
+    step: 5
+
+one_wire:
+  - platform: gpio
+    pin: GPIO4
+    id: ow_bus
+
+sensor:
+  # Датчики привязаны по адресам (проверено нагревом пальцами 2026-11-29).
+  # Это адреса датчиков стенда: ЗАМЕНИТЕ на свои (см. README).
+  - platform: dallas_temp
+    one_wire_id: ow_bus
+    address: 0xf1000000154b0a28
+    name: "Radiator in"
+    id: t_in
+    update_interval: 5s
+  - platform: dallas_temp
+    one_wire_id: ow_bus
+    address: 0xb6000000148cc528
+    name: "Radiator out"
+    id: t_out
+    update_interval: 5s
+  - platform: dallas_temp
+    one_wire_id: ow_bus
+    address: 0x0e00000014820228
+    name: "Air"
+    id: t_air
+    update_interval: 5s
+
+  - platform: pulse_counter
+    pin:
+      number: GPIO22
+      mode:
+        input: true
+        pullup: true
+    id: flow
+    name: "Flow"
+    unit_of_measurement: "L/min"
+    accuracy_decimals: 2
+    update_interval: 1s
+    filters:
+      - lambda: return x / ${flow_ppl};
+      - sliding_window_moving_average:
+          window_size: 3
+          send_every: 1
+    total:
+      name: "Total volume"
+      unit_of_measurement: "L"
+      accuracy_decimals: 2
+      filters:
+        - lambda: return x / ${flow_ppl};
+
+  # Тахо: 2 импульса на оборот. Внутренняя подтяжка + желательно внешние 10 кОм к 3,3 В.
+  - platform: pulse_counter
+    pin:
+      number: GPIO16
+      mode:
+        input: true
+        pullup: true
+    name: "Fan 1"
+    id: fan1
+    unit_of_measurement: "RPM"
+    accuracy_decimals: 0
+    update_interval: 3s
+    filters:
+      - multiply: 0.5
+  - platform: pulse_counter
+    pin:
+      number: GPIO17
+      mode:
+        input: true
+        pullup: true
+    name: "Fan 2"
+    id: fan2
+    unit_of_measurement: "RPM"
+    accuracy_decimals: 0
+    update_interval: 3s
+    filters:
+      - multiply: 0.5
+  - platform: pulse_counter
+    pin:
+      number: GPIO19
+      mode:
+        input: true
+        pullup: true
+    name: "Fan 3"
+    id: fan3
+    unit_of_measurement: "RPM"
+    accuracy_decimals: 0
+    update_interval: 3s
+    filters:
+      - multiply: 0.5
+  - platform: pulse_counter
+    pin:
+      number: GPIO21
+      mode:
+        input: true
+        pullup: true
+    name: "Fan 4"
+    id: fan4
+    unit_of_measurement: "RPM"
+    accuracy_decimals: 0
+    update_interval: 3s
+    filters:
+      - multiply: 0.5
+
+  - platform: template
+    name: "Fan duty"
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: return id(duty_now) * 100.0f;
+
+  # Уровень сигнала: ближе к 0 лучше; хуже -75 дБм связь обычно неустойчива.
+  - platform: wifi_signal
+    name: "WiFi signal"
+    update_interval: 5s
+
+output:
+  - platform: ledc
+    id: fan_pwm
+    pin: GPIO18
+    frequency: 25000Hz
+    inverted: ${pwm_inverted}
+
+binary_sensor:
+  - platform: template
+    name: "Temp sensor fail"
+    id: sensor_fail
+    lambda: |-
+      for (float t : {id(t_in).state, id(t_out).state, id(t_air).state})
+        if (isnan(t) || t < -20 || t > 120) return true;
+      return false;
+    filters:
+      - delayed_on: 15s
+
+  - platform: template
+    name: "Fan fail"
+    lambda: |-
+      if (id(duty_now) < 0.35f) return false;
+      for (float r : {id(fan1).state, id(fan2).state, id(fan3).state, id(fan4).state})
+        if (r < ${fan_min_rpm}) return true;
+      return false;
+    filters:
+      - delayed_on: 20s
+
+  - platform: template
+    name: "No flow"
+    lambda: return id(flow).state < 0.5;
+    filters:
+      - delayed_on: 10s
+
+interval:
+  - interval: 5s
+    then:
+      - lambda: |-
+          // Управление по воде: берём более тёплый из входа и выхода радиатора.
+          // Отказ любого из трёх датчиков (включая воздух) даёт 100%.
+          float hottest = -1000.0f;
+          bool missing = false;
+          for (float t : {id(t_in).state, id(t_out).state}) {
+            if (isnan(t)) missing = true;
+            else if (t > hottest) hottest = t;
+          }
+          const float dmin = ${fan_duty_min} / 100.0f;
+          float target;
+          if (missing || id(sensor_fail).state) {
+            target = 1.0f;                       // нет данных: максимум
+          } else if (id(manual_mode).state) {
+            target = id(manual_duty).state / 100.0f;
+          } else if (hottest <= ${fan_t_low}) {
+            target = dmin;
+          } else if (hottest >= ${fan_t_high}) {
+            target = 1.0f;
+          } else {
+            target = dmin + (1.0f - dmin) * (hottest - ${fan_t_low}) / (${fan_t_high} - ${fan_t_low});
+          }
+          // вверх сразу, вниз не быстрее 5% за шаг
+          if (target >= id(duty_now)) id(duty_now) = target;
+          else id(duty_now) = fmaxf(target, id(duty_now) - 0.05f);
+          id(fan_pwm).set_level(id(duty_now));
