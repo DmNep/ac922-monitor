@@ -84,13 +84,13 @@ sensor:
   # Это адреса датчиков стенда: ЗАМЕНИТЕ на свои (см. README).
   - platform: dallas_temp
     one_wire_id: ow_bus
-    address: 0xf1000000154b0a28
+    address: 0xb6000000148cc528
     name: "Radiator in"
     id: t_in
     update_interval: 5s
   - platform: dallas_temp
     one_wire_id: ow_bus
-    address: 0xb6000000148cc528
+    address: 0xf1000000154b0a28
     name: "Radiator out"
     id: t_out
     update_interval: 5s
