@@ -6,7 +6,9 @@
 
 Запуск: python board.py
 Страница: http://127.0.0.1:8765/
-Читает BMC по SSH, ничего на сервере не меняет.
+Читает BMC по SSH. Кнопки ручного управления вентиляторами пишут
+pwm на контроллер max31785a (находится по имени драйвера, не по номеру
+hwmon - тот может съехать после перезагрузки BMC).
 
 Настройки: board.local.json (см. board.local.example.json) или переменные
 окружения AC922_BMC_SSH и ESP_HOST.
@@ -55,11 +57,51 @@ ESP_NAMES = {
 }
 ESP_SKIP = {"Total volume", "sensor/Total volume"}
 
+# Стадии загрузки хоста - из штатного dbus-свойства BootProgress
+# (xyz.openbmc_project.State.Boot.Progress), а не из лога консоли:
+# obmc-console.log на этой машине ведёт себя как кольцевой буфер
+# (размер не растёт монотонно), поэтому отслеживать "байты с момента
+# включения" по нему ненадёжно.
+STAGE_LABELS = ["Выкл", "Старт", "Hostboot", "Процессоры", "Память", "Доп. CPU", "PCI", "Загрузка ОС", "Готово"]
+STAGE_ORDER = {
+    "Unspecified": 1,
+    "MotherboardInit": 2,
+    "PrimaryProcInit": 3,
+    "BusInit": 3,
+    "MemoryInit": 4,
+    "SecondaryProcInit": 5,
+    "PCIInit": 6,
+    "OSStart": 7,
+    "OSRunning": 8,
+    "SystemInitComplete": 8,
+    "OSBootComplete": 8,
+    "BootComplete": 8,
+}
+STAGE_CHECK_SH = """
+p=$(busctl get-property org.openbmc.control.Power /org/openbmc/control/power0 org.openbmc.control.Power pgood 2>/dev/null | awk '{print $2}')
+b=$(busctl get-property xyz.openbmc_project.State.Host /xyz/openbmc_project/state/host0 xyz.openbmc_project.State.Boot.Progress BootProgress 2>/dev/null)
+echo "PGOOD=$p"
+echo "BOOT=$b"
+mca=$(tail -c 4000 /var/log/obmc-console.log 2>/dev/null | grep -oE 'pu\\.mca:[a-z0-9]+:[a-z0-9]+:[a-z0-9]+:[a-z0-9]+:[a-z0-9]+' | tail -1)
+echo "MCA=$mca"
+"""
+
 # Свои пороги по температурам блоков питания (temp1..temp3), °C.
 # ПРЕДВАРИТЕЛЬНЫЕ: в дежурном режиме было 21-28 °C, под нагрузкой ещё не замеряли.
 # После замеров под нагрузкой поменяйте здесь и перезапустите страницу.
 PSU_WARN_C = 50   # "внимание" от этого значения
 PSU_CRIT_C = 65   # "авария" от этого значения
+
+# Аварийный порог для датчиков контура на ESP32 (вход, выход, воздух), °C.
+# ПРЕДВАРИТЕЛЬНЫЙ: при 40 °C прошивка уже даёт вентиляторам 100%.
+LOOP_CRIT_C = 45
+LOOP_TEMPS = ("sensor/Radiator in", "sensor/Radiator out", "sensor/Air")
+
+# Начала заголовка страницы: по ним ищется окно браузера, чтобы мигать им на панели задач.
+TITLE_OK = "AC922 монитор"
+TITLE_ALARM = ("⚠ АВАРИЯ AC922", "■ АВАРИЯ AC922")
+# python board.py --test-alarm: учебная тревога, чтобы проверить мигание
+TEST_ALARM = "--test-alarm" in sys.argv
 
 # Скрипт выполняется на BMC (Python 2.7 + dbus). Печатает JSON-строки в stdout.
 REMOTE = r"""
@@ -329,7 +371,8 @@ HTML = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AC922</title>
+<title>AC922 монитор</title>
+<link id="icon" rel="icon" href="data:,">
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -369,12 +412,52 @@ HTML = """<!DOCTYPE html>
   .row.crit .name, .row.crit .val, .row.crit .st { background: #3a1414; }
   .row.crit .st { color: #ff7b7b; }
   .row.unknown { color: #666; }
+  .stagebar { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+  .stage-step {
+    padding: 2px 7px; border: 1px solid #2a2a2a; border-radius: 3px;
+    color: #555; font-size: 10px;
+  }
+  .stage-step.done { color: #3ddc84; border-color: #1f4330; }
+  .stage-step.now {
+    color: #121212; background: #3ddc84; border-color: #3ddc84; font-weight: 600;
+  }
+  .fanctl { margin-top: 6px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .fanctl button {
+    background: #1c1c1c; color: #d8d8d8; border: 1px solid #333; border-radius: 3px;
+    padding: 3px 9px; font: inherit; cursor: pointer;
+  }
+  .fanctl button:hover { border-color: #3ddc84; }
+  .fanctl button:disabled { opacity: 0.5; cursor: default; }
+  .fanctl button.auto { border-color: #555; }
+  #alarm {
+    display: none; margin-top: 6px; padding: 5px 8px; border-radius: 3px;
+    background: #c62828; color: #fff; font-size: 13px; font-weight: 700;
+  }
+  #flash {
+    display: none; position: fixed; inset: 0; z-index: 10; pointer-events: none;
+    background: rgba(255, 0, 0, 0.28); box-shadow: inset 0 0 0 8px #ff2020;
+  }
+  body.alarm #alarm { display: block; }
+  /* одна вспышка в секунду: чаще небезопасно для людей со светочувствительностью */
+  body.alarm #flash { display: block; animation: flash 1s steps(1, end) infinite; }
+  @keyframes flash { 0% { opacity: 1; } 50% { opacity: 0; } }
 </style>
 </head>
 <body>
+<div id="flash"></div>
 <header>
   <h1>AC922</h1>
   <div class="meta"><span id="dot" class="dot off">●</span> <span id="state">подключение</span></div>
+  <div id="alarm" role="alert"></div>
+  <div id="stage" class="stagebar"></div>
+  <div id="mca" class="meta" style="display:none"></div>
+  <div class="fanctl">
+    <button data-level="quiet">1400 об</button>
+    <button data-level="mid">2600 об</button>
+    <button data-level="high">4250 об</button>
+    <button data-level="auto" class="auto">Авто</button>
+    <span id="fanctl-msg" class="meta"></span>
+  </div>
 </header>
 <div id="cols">
 <main id="list"></main>
@@ -525,7 +608,8 @@ function paintLoss(loss) {
 // Цвет уровня Wi-Fi: от -65 дБм зелёный, от -75 жёлтый, хуже красный; без связи серый.
 function paintEspValue(el, s, phase) {
   el.textContent = fmt(s.value, s.unit);
-  if (s.id !== "sensor/WiFi signal") return;
+  if (s.st === "crit") { el.style.color = "#ff7b7b"; return; }
+  if (s.id !== "sensor/WiFi signal") { el.style.color = ""; return; }
   const v = s.value;
   el.style.color = phase !== "live" || v == null ? "#8a8a8a" : v >= -65 ? "#3ddc84" : v >= -75 ? "#e6b450" : "#ff7b7b";
 }
@@ -578,10 +662,81 @@ function applyEsp(list, phase, loss) {
   }
   paintLoss(loss);
 }
+let stageKey = "";
+function applyStage(stage) {
+  if (!stage || !stage.labels) return;
+  const key = stage.idx + "|" + stage.labels.join(",");
+  if (key !== stageKey) {
+    stageKey = key;
+    const root = document.getElementById("stage");
+    root.replaceChildren();
+    stage.labels.forEach((label, i) => {
+      const el = document.createElement("span");
+      el.className = "stage-step" + (i < stage.idx ? " done" : i === stage.idx ? " now" : "");
+      el.textContent = label;
+      root.appendChild(el);
+    });
+  }
+  const mcaEl = document.getElementById("mca");
+  if (stage.mca) {
+    mcaEl.textContent = "тренируется: " + stage.mca;
+    mcaEl.style.display = "";
+  } else {
+    mcaEl.style.display = "none";
+  }
+}
+// Тревога по температуре: мигают экран, заголовок и значок вкладки.
+const TITLE_OK = "__TITLE_OK__";
+const TITLE_ALARM = ["__TITLE_ALARM_0__", "__TITLE_ALARM_1__"];
+let alarmTimer = null;
+let alarmTick = 0;
+function setIcon(color) {
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><circle cx="16" cy="16" r="15" fill="' + color + '"/></svg>';
+  document.getElementById("icon").href = "data:image/svg+xml," + encodeURIComponent(svg);
+}
+function blinkTab() {
+  alarmTick ^= 1;
+  document.title = TITLE_ALARM[alarmTick];
+  setIcon(alarmTick ? "#ff2020" : "#ffd500");
+}
+function applyAlarm(list) {
+  const on = list.length > 0;
+  document.body.classList.toggle("alarm", on);
+  document.getElementById("alarm").textContent = on ? "АВАРИЯ ПО ТЕМПЕРАТУРЕ: " + list.join(" · ") : "";
+  if (on && alarmTimer === null) {
+    blinkTab();
+    alarmTimer = setInterval(blinkTab, 1000);
+  } else if (!on && alarmTimer !== null) {
+    clearInterval(alarmTimer);
+    alarmTimer = null;
+    document.title = TITLE_OK;
+    setIcon("#3ddc84");
+  }
+}
+setIcon("#3ddc84");
 function setState(text, on) {
   document.getElementById("state").textContent = text;
   document.getElementById("dot").className = on ? "dot" : "dot off";
 }
+document.querySelectorAll(".fanctl button").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const msgEl = document.getElementById("fanctl-msg");
+    document.querySelectorAll(".fanctl button").forEach((b) => (b.disabled = true));
+    msgEl.textContent = "отправка...";
+    try {
+      const r = await fetch("/api/fan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ level: btn.dataset.level }),
+      });
+      const j = await r.json();
+      msgEl.textContent = j.ok ? "ок" : "ошибка: " + j.msg;
+    } catch (e) {
+      msgEl.textContent = "ошибка сети";
+    }
+    document.querySelectorAll(".fanctl button").forEach((b) => (b.disabled = false));
+  });
+});
 const es = new EventSource("/events");
 es.onopen = () => setState("канал открыт", true);
 es.onerror = () => {
@@ -596,6 +751,8 @@ es.onmessage = (ev) => {
     return;
   }
   if (msg.esp || msg.espLoss !== undefined) applyEsp(msg.esp || [], msg.espPhase || "live", msg.espLoss);
+  applyStage(msg.stage);
+  if (msg.alarm) applyAlarm(msg.alarm);
   if (msg.t !== "snap" && msg.t !== "frame") return;
   if (!msg.s) return;
   sensors = new Map(msg.s.map(s => [s.id, s]));
@@ -616,8 +773,63 @@ es.onmessage = (ev) => {
 </html>
 """
 
+# Ручные пресеты вентиляторов: базовый PWM (0-255) и подпись в RPM
+# (ориентир, реальные обороты зависят от температуры/стадии загрузки -
+# смотреть в колонке "Вентиляторы"). Небольшой разброс между каналами -
+# чтобы 4 вентилятора не бились в резонанс на одинаковой частоте.
+FAN_LEVELS = {
+    "quiet": (55, "~1400"),
+    "mid": (85, "~2600"),
+    "high": (130, "~4250"),
+}
+FAN_OFFSETS = {1: -6, 2: -2, 3: 2, 4: 6}
+
+FAN_SET_SH = """
+for d in /sys/class/hwmon/hwmon*; do
+  if [ "$(cat "$d/name" 2>/dev/null)" = "max31785a" ]; then
+    %(body)s
+    echo OK
+    exit 0
+  fi
+done
+echo "ERR: max31785a not found"
+"""
+
+
+def apply_fan_level(level):
+    if level == "auto":
+        body = "; ".join('echo 3 > "$d/pwm%d_enable"' % i for i in (1, 2, 3, 4))
+    elif level in FAN_LEVELS:
+        base, _ = FAN_LEVELS[level]
+        parts = []
+        for i in (1, 2, 3, 4):
+            v = max(0, min(255, base + FAN_OFFSETS[i]))
+            parts.append('echo 1 > "$d/pwm%d_enable"; echo %d > "$d/pwm%d"' % (i, v, i))
+        body = "; ".join(parts)
+    else:
+        return False, "неизвестный уровень"
+    script = FAN_SET_SH % {"body": body}
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        # байты, не text=True: в текстовом режиме Windows подменяет \n на \r\n,
+        # а busybox sh на BMC ломается на \r перед ключевыми словами (for..do)
+        proc = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", SSH_HOST, "sh", "-s"],
+            input=script.encode("utf-8"), capture_output=True, timeout=10, creationflags=flags,
+        )
+        out = proc.stdout.decode("utf-8", "replace").strip()
+    except Exception as exc:
+        return False, str(exc)
+    if "OK" in out.splitlines():
+        return True, "ok"
+    return False, out or "нет ответа"
+
+
 def with_limits(text):
-    return (text.replace("__PSU_WARN_C__", str(PSU_WARN_C))
+    return (text.replace("__TITLE_OK__", TITLE_OK)
+                .replace("__TITLE_ALARM_0__", TITLE_ALARM[0])
+                .replace("__TITLE_ALARM_1__", TITLE_ALARM[1])
+                .replace("__PSU_WARN_C__", str(PSU_WARN_C))
                 .replace("__PSU_CRIT_C__", str(PSU_CRIT_C)))
 
 
@@ -634,6 +846,8 @@ esp_sensors = {}
 esp_phase = "connecting"
 esp_last = 0.0
 esp_pings = []
+stage_idx = 0
+stage_mca = ""
 stop = threading.Event()
 ESP_ORDER = {name: i for i, name in enumerate((
     "Сигнал Wi-Fi",  # первым: стоит сразу под строкой «Потеря пакетов»
@@ -641,6 +855,84 @@ ESP_ORDER = {name: i for i, name in enumerate((
     "Вент. 1", "Вент. 2", "Вент. 3", "Вент. 4", "ШИМ вент.",
 ))}
 PING_WINDOW = 20
+
+
+def temp_alarms():
+    """Температуры в аварии. Вызывать, уже держа state_lock.
+
+    При обрыве связи остаются последние значения: тревога сама не гаснет.
+    """
+    found = []
+    for row in sensors.values():
+        if row.get("unit") == "C" and row.get("st") == "crit" and row.get("value") is not None:
+            found.append("%s %.1f °C" % (row["name"], row["value"]))
+    for sid in LOOP_TEMPS:
+        row = esp_sensors.get(sid)
+        if row and row.get("st") == "crit":
+            found.append("%s %.1f °C" % (row["name"], row["value"]))
+    if TEST_ALARM:
+        found.append("УЧЕБНАЯ ТРЕВОГА (проверка)")
+    return sorted(found)
+
+
+def find_monitor_windows():
+    """Окна Windows, у которых заголовок начинается как у страницы монитора."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    found = []
+    proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def visit(hwnd, _):
+        if user32.IsWindowVisible(wintypes.HWND(hwnd)):
+            buf = ctypes.create_unicode_buffer(256)
+            user32.GetWindowTextW(wintypes.HWND(hwnd), buf, 256)
+            if buf.value.startswith((TITLE_OK,) + TITLE_ALARM):
+                found.append(hwnd)
+        return True
+
+    user32.EnumWindows(proc_type(visit), 0)
+    return found
+
+
+def flash_window(hwnd, on):
+    """Мигание заголовком окна и значком на панели задач (FlashWindowEx)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class FLASHWINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.UINT), ("hwnd", wintypes.HWND),
+                    ("dwFlags", wintypes.DWORD), ("uCount", wintypes.UINT),
+                    ("dwTimeout", wintypes.DWORD)]
+
+    # 3 = заголовок и значок, 4 = мигать до отмены; 0 = остановить
+    info = FLASHWINFO(ctypes.sizeof(FLASHWINFO), hwnd, 3 | 4 if on else 0, 0, 0)
+    ctypes.windll.user32.FlashWindowEx(ctypes.byref(info))
+
+
+def taskbar_loop():
+    if sys.platform != "win32":
+        return
+    flashing = set()
+    while not stop.is_set():
+        with state_lock:
+            alarm = bool(temp_alarms())
+        try:
+            if alarm:
+                # повторяем: окно могли открыть заново или переключить вкладку
+                for hwnd in find_monitor_windows():
+                    flash_window(hwnd, True)
+                    flashing.add(hwnd)
+            elif flashing:
+                for hwnd in flashing:
+                    flash_window(hwnd, False)
+                flashing.clear()
+        except Exception as exc:
+            print("taskbar:", exc, file=sys.stderr)
+        stop.wait(3)
+    for hwnd in flashing:
+        flash_window(hwnd, False)
 
 
 def frame_payload():
@@ -663,6 +955,8 @@ def frame_payload():
             "esp": [row for row in esp_sensors.values() if row["name"] != "Объём"],
             "espPhase": esp_now,
             "espLoss": loss,
+            "alarm": temp_alarms(),
+            "stage": {"idx": stage_idx, "labels": STAGE_LABELS, "mca": stage_mca},
         },
         separators=(",", ":"),
     )
@@ -737,6 +1031,9 @@ def take_esp(obj):
         rec["ord"] = ESP_ORDER.get(rec["name"], 9)
     if "value" in obj and obj["value"] is not None:
         rec["value"] = obj["value"]
+    if sid in LOOP_TEMPS:
+        v = rec["value"]
+        rec["st"] = "crit" if isinstance(v, (int, float)) and v >= LOOP_CRIT_C else "ok"
     if obj.get("uom"):
         rec["unit"] = obj["uom"]
     return True
@@ -782,6 +1079,41 @@ def ping_loop():
             esp_pings.append(ok)
             del esp_pings[:-PING_WINDOW]
         stop.wait(1)
+
+
+def stage_loop():
+    global stage_idx, stage_mca
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    while not stop.is_set():
+        try:
+            proc = subprocess.run(
+                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", SSH_HOST, "sh", "-s"],
+                input=STAGE_CHECK_SH.encode("utf-8"), capture_output=True, timeout=10, creationflags=flags,
+            )
+            out_lines = proc.stdout.decode("utf-8", "replace").splitlines()
+        except Exception:
+            out_lines = []
+        pgood = None
+        boot_name = None
+        mca = ""
+        for l in out_lines:
+            if l.startswith("PGOOD="):
+                pgood = l[len("PGOOD="):].strip()
+            elif l.startswith("BOOT="):
+                # пример: s "xyz.openbmc_project.State.Boot.Progress.ProgressStages.MotherboardInit"
+                boot_name = l.rsplit(".", 1)[-1].rstrip('"').strip()
+            elif l.startswith("MCA="):
+                mca = l[len("MCA="):].strip()
+        with state_lock:
+            if pgood != "1":
+                stage_idx = 0
+                stage_mca = ""
+            else:
+                stage_idx = STAGE_ORDER.get(boot_name, stage_idx or 1)
+                stage_mca = mca
+            payload = frame_payload()
+        broadcast(payload)
+        stop.wait(4)
 
 
 def esp_loop():
@@ -878,6 +1210,33 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         return
 
+    def do_POST(self):
+        if self.path != "/api/fan":
+            self.send_error(404)
+            return
+        # Команду принимаем только от своей страницы. Чужой сайт не может послать
+        # application/json без разрешения (мы его не даём), а проверка Host
+        # закрывает подмену адреса через DNS.
+        own = ("127.0.0.1:%d" % PORT, "localhost:%d" % PORT)
+        kind = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if self.headers.get("Host") not in own or kind != "application/json":
+            self.close_connection = True  # тело запроса не читаем
+            self.send_error(403)
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            body = json.loads(raw or b"{}")
+        except json.JSONDecodeError:
+            body = {}
+        ok, msg = apply_fan_level(str(body.get("level") or ""))
+        resp = json.dumps({"ok": ok, "msg": msg}).encode("utf-8")
+        self.send_response(200 if ok else 400)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(resp)))
+        self.end_headers()
+        self.wfile.write(resp)
+
     def do_GET(self):
         if self.path.startswith("/events"):
             self.send_response(200)
@@ -920,9 +1279,11 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     threading.Thread(target=bmc_loop, daemon=True).start()
+    threading.Thread(target=stage_loop, daemon=True).start()
     threading.Thread(target=esp_loop, daemon=True).start()
     threading.Thread(target=ping_loop, daemon=True).start()
     threading.Thread(target=publish_status, daemon=True).start()
+    threading.Thread(target=taskbar_loop, daemon=True).start()
     server = BoardServer((HOST, PORT), Handler)
     print(f"http://{HOST}:{PORT}/", flush=True)
     try:
