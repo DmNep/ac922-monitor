@@ -3,6 +3,13 @@
 !/.gitignore
 !/LICENSE
 !/README.md
+!/README.en.md
+!/docs/
+/docs/*
+!/docs/screenshots/
+/docs/screenshots/*
+!/docs/screenshots/monitor.png
+!/docs/screenshots/alarm.png
 !/board.py
 !/board.local.example.json
 !/flow_only.yaml

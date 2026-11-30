@@ -77,6 +77,8 @@ STAGE_ORDER = {
     "OSBootComplete": 8,
     "BootComplete": 8,
 }
+# Сколько ждать ответ о стадии, с. На занятом BMC замерено около 27 с.
+STAGE_TIMEOUT = 60
 STAGE_CHECK_SH = """
 p=$(busctl get-property org.openbmc.control.Power /org/openbmc/control/power0 org.openbmc.control.Power pgood 2>/dev/null | awk '{print $2}')
 b=$(busctl get-property xyz.openbmc_project.State.Host /xyz/openbmc_project/state/host0 xyz.openbmc_project.State.Boot.Progress BootProgress 2>/dev/null)
@@ -106,7 +108,7 @@ TEST_ALARM = "--test-alarm" in sys.argv
 # Скрипт выполняется на BMC (Python 2.7 + dbus). Печатает JSON-строки в stdout.
 REMOTE = r"""
 from __future__ import print_function
-import glob, json, os, sys
+import glob, json, os, signal, sys
 import dbus, gobject
 from dbus.mainloop.glib import DBusGMainLoop
 
@@ -146,9 +148,29 @@ def plain(v):
     return v
 
 
+PARENT = os.getppid()  # the SSH session process that started us
+# Keep this script ASCII-only: Python 2.7 gets it on stdin without a coding line.
+
+
+def send(stream, text):
+    # Without the monitor the script must exit, or it stays on the BMC and loads it.
+    # The main loop swallows ordinary exceptions and keeps running, hence _exit.
+    # alarm: if a write hangs on a dead connection, SIGALRM kills the process.
+    signal.alarm(60)
+    try:
+        stream.write(text)
+        stream.flush()
+    except (IOError, OSError):
+        os._exit(0)
+    signal.alarm(0)
+
+
+def log(text):
+    send(sys.stderr, text)
+
+
 def emit(kind, rows):
-    sys.stdout.write(json.dumps({"t": kind, "s": rows}, separators=(",", ":")) + "\n")
-    sys.stdout.flush()
+    send(sys.stdout, json.dumps({"t": kind, "s": rows}, separators=(",", ":")) + "\n")
 
 
 def group_of(path):
@@ -299,11 +321,9 @@ def psu_tick():
 
 
 def load_all():
-    sys.stderr.write("scan start\n")
-    sys.stderr.flush()
+    log("scan start\n")
     tree = mapper.GetSubTree("/xyz/openbmc_project/sensors", 0, ["xyz.openbmc_project.Sensor.Value"])
-    sys.stderr.write("scan paths %d\n" % len(tree))
-    sys.stderr.flush()
+    log("scan paths %d\n" % len(tree))
     fresh = []
     done = 0
     for path, owners in tree.items():
@@ -315,14 +335,11 @@ def load_all():
             read_path(service, path)
             fresh.append(path)
         except Exception as exc:
-            sys.stderr.write("read %s: %s\n" % (path, exc))
-            sys.stderr.flush()
+            log("read %s: %s\n" % (path, exc))
         done += 1
         if done % 24 == 0:
-            sys.stderr.write("scan %d\n" % done)
-            sys.stderr.flush()
-    sys.stderr.write("scan done %d\n" % len(cache))
-    sys.stderr.flush()
+            log("scan %d\n" % done)
+    log("scan done %d\n" % len(cache))
     return fresh
 
 
@@ -348,6 +365,8 @@ def rescan():
 
 
 def beat():
+    if os.getppid() != PARENT:  # the SSH session is gone
+        os._exit(0)
     emit("beat", [])
     return True
 
@@ -676,6 +695,12 @@ function applyStage(stage) {
       el.textContent = label;
       root.appendChild(el);
     });
+    if (stage.idx === null) {
+      const note = document.createElement("span");
+      note.className = "meta";
+      note.textContent = "стадия неизвестна: нет ответа BMC";
+      root.appendChild(note);
+    }
   }
   const mcaEl = document.getElementById("mca");
   if (stage.mca) {
@@ -846,7 +871,7 @@ esp_sensors = {}
 esp_phase = "connecting"
 esp_last = 0.0
 esp_pings = []
-stage_idx = 0
+stage_idx = None  # None: стадия неизвестна
 stage_mca = ""
 stop = threading.Event()
 ESP_ORDER = {name: i for i, name in enumerate((
@@ -1081,6 +1106,30 @@ def ping_loop():
         stop.wait(1)
 
 
+def read_stage(lines, previous):
+    """Разбор ответа STAGE_CHECK_SH. Возвращает (номер стадии или None, mca).
+
+    None значит «неизвестно». «Выкл» (0) только если BMC прямо ответил PGOOD=0.
+    """
+    pgood = None
+    boot_name = None
+    mca = ""
+    for l in lines:
+        if l.startswith("PGOOD="):
+            pgood = l[len("PGOOD="):].strip()
+        elif l.startswith("BOOT="):
+            # пример: s "xyz.openbmc_project.State.Boot.Progress.ProgressStages.MotherboardInit"
+            boot_name = l.rsplit(".", 1)[-1].rstrip('"').strip()
+        elif l.startswith("MCA="):
+            mca = l[len("MCA="):].strip()
+    if pgood == "0":
+        return 0, ""
+    if pgood != "1":
+        return None, ""
+    # питание есть, а стадия не прочиталась: держим прошлую, только если хост был включён
+    return STAGE_ORDER.get(boot_name, previous or None), mca
+
+
 def stage_loop():
     global stage_idx, stage_mca
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -1088,29 +1137,15 @@ def stage_loop():
         try:
             proc = subprocess.run(
                 ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", SSH_HOST, "sh", "-s"],
-                input=STAGE_CHECK_SH.encode("utf-8"), capture_output=True, timeout=10, creationflags=flags,
+                input=STAGE_CHECK_SH.encode("utf-8"), capture_output=True,
+                timeout=STAGE_TIMEOUT, creationflags=flags,
             )
             out_lines = proc.stdout.decode("utf-8", "replace").splitlines()
-        except Exception:
+        except Exception as exc:
+            print("stage:", type(exc).__name__, file=sys.stderr)
             out_lines = []
-        pgood = None
-        boot_name = None
-        mca = ""
-        for l in out_lines:
-            if l.startswith("PGOOD="):
-                pgood = l[len("PGOOD="):].strip()
-            elif l.startswith("BOOT="):
-                # пример: s "xyz.openbmc_project.State.Boot.Progress.ProgressStages.MotherboardInit"
-                boot_name = l.rsplit(".", 1)[-1].rstrip('"').strip()
-            elif l.startswith("MCA="):
-                mca = l[len("MCA="):].strip()
         with state_lock:
-            if pgood != "1":
-                stage_idx = 0
-                stage_mca = ""
-            else:
-                stage_idx = STAGE_ORDER.get(boot_name, stage_idx or 1)
-                stage_mca = mca
+            stage_idx, stage_mca = read_stage(out_lines, stage_idx)
             payload = frame_payload()
         broadcast(payload)
         stop.wait(4)
@@ -1151,6 +1186,47 @@ def drain_stderr(pipe):
             print("bmc:", text, file=sys.stderr)
 
 
+_job = None  # держим описатель открытым, пока жив монитор
+
+
+def tie_to_monitor(proc):
+    """Windows сама не закрывает дочерний ssh. Job Object закроет его вместе с монитором,
+    даже если монитор остановили принудительно."""
+    global _job
+    if sys.platform != "win32":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    class BASIC(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD)]
+
+    class EXTENDED(ctypes.Structure):
+        _fields_ = [("Basic", BASIC), ("IoInfo", ctypes.c_uint64 * 6),
+                    ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateJobObjectW.restype = wintypes.HANDLE
+    k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    if _job is None:
+        job = k32.CreateJobObjectW(None, None)
+        info = EXTENDED()
+        info.Basic.LimitFlags = 0x2000  # KILL_ON_JOB_CLOSE
+        if not job or not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            print("job: ошибка", ctypes.get_last_error(), file=sys.stderr)
+            return
+        _job = job
+    if not k32.AssignProcessToJobObject(_job, int(proc._handle)):
+        print("job: ошибка", ctypes.get_last_error(), file=sys.stderr)
+
+
 def bmc_loop():
     global bmc_ok
     while not stop.is_set():
@@ -1166,6 +1242,7 @@ def bmc_loop():
             text=True,
             bufsize=1,
         )
+        tie_to_monitor(proc)
         threading.Thread(target=drain_stderr, args=(proc.stderr,), daemon=True).start()
         with state_lock:
             bmc_phase = "connecting"
