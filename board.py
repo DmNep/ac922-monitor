@@ -488,9 +488,9 @@ HTML = """<!DOCTYPE html>
 <script>
 const GROUPS = {
   temperature: "Температура",
-  psu: "БП · пороги __PSU_WARN_C__/__PSU_CRIT_C__ °C",
+  psu: "БП · мощность: сейчас/макс.5с",
   fan_tach: "Вентиляторы",
-  power: "Мощность",
+  power: "Мощность · сейчас / макс.5с",
   voltage: "Напряжение",
   current: "Ток",
   other: "Прочее"
@@ -507,6 +507,13 @@ function decimals(unit) {
 function fmt(value, unit) {
   if (value === null || value === undefined || Number.isNaN(value)) return "—";
   return Number(value).toFixed(decimals(unit)) + (unit ? " " + unit : "");
+}
+function fmtPower(s) {
+  if (s.max5 == null || Number.isNaN(Number(s.max5))) return fmt(s.value, s.unit);
+  const d = decimals(s.unit);
+  const cur = s.value == null ? "—" : Number(s.value).toFixed(d);
+  const max = Number(s.max5).toFixed(d);
+  return cur + " / " + max + (s.unit ? " " + s.unit : "");
 }
 function natKey(name) {
   return name.split(/(\\d+)/).map((part, i) => (i % 2 ? Number(part) : part));
@@ -568,7 +575,7 @@ function paint(s) {
   const node = nodes.get(s.id);
   if (!node) return;
   node.row.className = "row " + (s.st || "unknown");
-  node.val.textContent = fmt(s.value, s.unit);
+  node.val.textContent = s.unit === "W" ? fmtPower(s) : fmt(s.value, s.unit);
   node.st.textContent = ST[s.st] || s.st;
 }
 function rebuild(list) {
@@ -865,6 +872,7 @@ clients = []
 clients_lock = threading.Lock()
 state_lock = threading.Lock()
 sensors = {}
+power_history = {}  # id -> [(ts, value), ...], скользящее окно для max5
 bmc_phase = "connecting"  # connecting | live | down
 last_line = 0.0
 esp_sensors = {}
@@ -1018,6 +1026,27 @@ def publish_status():
         stop.wait(1)
 
 
+POWER_MAX_WINDOW_S = 5.0
+
+
+def track_power_max(row):
+    """Для датчиков мощности (W) держим максимум за последние 5 секунд
+    и кладём его прямо в row["max5"], чтобы он уехал в payload как есть."""
+    if row.get("unit") != "W" or row.get("value") is None:
+        return
+    try:
+        value = float(row["value"])
+    except (TypeError, ValueError):
+        return
+    now = time.time()
+    hist = power_history.setdefault(row["id"], [])
+    hist.append((now, value))
+    cutoff = now - POWER_MAX_WINDOW_S
+    while hist and hist[0][0] < cutoff:
+        hist.pop(0)
+    row["max5"] = max(v for _, v in hist)
+
+
 def apply_line(line):
     global bmc_phase, last_line
     try:
@@ -1031,9 +1060,11 @@ def apply_line(line):
         if kind == "snap":
             sensors.clear()
             for row in msg.get("s", []):
+                track_power_max(row)
                 sensors[row["id"]] = row
         elif kind == "up":
             for row in msg.get("s", []):
+                track_power_max(row)
                 sensors[row["id"]] = row
         else:
             return
