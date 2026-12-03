@@ -72,6 +72,9 @@ python board.py
 
 The BMC needs Python 2.7 with the `dbus` and `gobject` modules: the script is sent there over SSH and is not saved.
 
+## Log
+While running, the monitor appends a row every 10 s to `logs/ac922-YYYY-MM-DD.csv`: power, loop water and air, flow, fans and the server's maximum temperatures. When a source loses its link, its cells stay empty. `loop_heat_w` estimates the heat released by the water from flow and temperature difference; without calibrating the sensors and flow meter it is a rough figure. The monitor never deletes old files.
+
 ## Power supply thresholds
 `PSU_WARN_C = 50` and `PSU_CRIT_C = 65` at the top of `board.py`.
 
@@ -117,7 +120,7 @@ The `flow_ppl` factor (450 pulses per liter) is nominal; verify it by measuring 
 | tachometers of fans 1–4 | GPIO16, GPIO17, GPIO19, GPIO21 |
 | PWM for all fans | GPIO18 through a 2N3904 transistor |
 
-- **PWM:** GPIO18 → 1 kΩ → base; base → 10 kΩ → GND; emitter → GND; collector → the PWM wires of all four fans. They share one speed. Keep `pwm_inverted: "true"` with this circuit. A full stop at 0% is not guaranteed.
+- **PWM:** GPIO18 → 1 kΩ → base; base → 10 kΩ → GND; emitter → GND; collector → the PWM wires of all four fans. They share one speed. Keep `pwm_inverted: "true"` with this circuit. Not every fan stops at 0%: check yours. If yours do not, the firmware cannot turn them off.
 - **Tach:** external 10 kΩ pull-ups to 3.3 V are recommended. Before connecting, make sure there is no 12 or 24 V on the tach and PWM wires.
 - **Fans** run from their own 12 or 24 V supplies (per the fan datasheet). Connect their negative terminals to the board's GND. Do not join the positive terminals of different supplies.
 
@@ -133,7 +136,9 @@ Use **only one** power source. On a test rig with a 30-pin expansion board, usin
 
 ### How the fans are controlled
 - Control follows the warmer of the radiator inlet and outlet sensors: 25% up to 25 °C, 100% from 40 °C, linear in between. The thresholds are set in `substitutions`.
-- Speed goes up immediately and comes down by no more than 5% every 5 seconds.
+- **Switch-off:** if the warmer of these two sensors reads below 27 °C and there is flow, the fans turn off. They start again at 29 °C. After a board reboot they wait for 29 °C too: once readings and flow are present and the water is colder, the fans turn off. Without flow (`No flow`, or under 0.5 L/min) they are not turned off. A radiator cannot cool the water below room air temperature.
+- **Restart from a stop:** 100% for about 10 seconds first, then the temperature-based speed. If in automatic mode any fan stays stopped for about 20 seconds, the kick is repeated, at most three times until the next switch-off. After that the speed does not go below 40%.
+- Speed goes up immediately and comes down by no more than 5% every 5 seconds (except on switch-off and at the end of a kick).
 - It starts at 100%. Missing inlet or outlet readings also mean 100%. A failure of any of the three sensors, air included, gives 100% after a delay of about 15 seconds.
 - **Manual mode** (`Fan manual mode`) sets the speed with a slider and **ignores overheating**; only a sensor failure overrides it. It is off after a reboot.
 - The logic runs on the board itself and does not depend on the monitor. Without Wi-Fi, ESPHome reboots the board periodically by default (every 15 minutes).
@@ -153,6 +158,8 @@ Use **only one** power source. On a test rig with a 30-pin expansion board, usin
   | 100% | 2770–2810 rpm | 2670 rpm |
 
   These are the speeds of the test rig's fans; other models will differ.
+- The test rig's fans stop at 0%. Starting at 25–30%, fan 4 did not spin up; at 35%, 40% and 100% all of them did (one or a few tries each).
+- Cold-water switch-off and the automatic kick start were tested on the board with temporarily changed thresholds. Later, with the standard firmware and real values: after a reboot at 27.5 °C the fans turned off, then kick-started when the water reached 29 °C. The no-flow interlock and the repeat kick were not tested.
 - **Not tested:** the alarms (`Fan fail`, `Temp sensor fail`, `No flow`) with a real failure, the switch to 100% on sensor failure, automatic spin-up while heating to the upper threshold, and cooling under server load.
 - The monitor and firmware are **not fire protection** and do not replace a smoke detector or the server's built-in protections.
 

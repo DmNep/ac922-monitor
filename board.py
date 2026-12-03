@@ -14,9 +14,11 @@ hwmon - тот может съехать после перезагрузки BMC
 окружения AC922_BMC_SSH и ESP_HOST.
 """
 
+import csv
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -62,7 +64,7 @@ ESP_SKIP = {"Total volume", "sensor/Total volume"}
 # obmc-console.log на этой машине ведёт себя как кольцевой буфер
 # (размер не растёт монотонно), поэтому отслеживать "байты с момента
 # включения" по нему ненадёжно.
-STAGE_LABELS = ["Выкл", "Старт", "Hostboot", "Процессоры", "Память", "Доп. CPU", "PCI", "Загрузка ОС", "Готово"]
+STAGE_LABELS = ["Выкл", "Старт", "Hostboot", "Процессоры", "Память", "Доп. CPU", "PCI", "Загрузка ОС"]
 STAGE_ORDER = {
     "Unspecified": 1,
     "MotherboardInit": 2,
@@ -440,14 +442,6 @@ HTML = """<!DOCTYPE html>
   .stage-step.now {
     color: #121212; background: #3ddc84; border-color: #3ddc84; font-weight: 600;
   }
-  .fanctl { margin-top: 6px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-  .fanctl button {
-    background: #1c1c1c; color: #d8d8d8; border: 1px solid #333; border-radius: 3px;
-    padding: 3px 9px; font: inherit; cursor: pointer;
-  }
-  .fanctl button:hover { border-color: #3ddc84; }
-  .fanctl button:disabled { opacity: 0.5; cursor: default; }
-  .fanctl button.auto { border-color: #555; }
   #alarm {
     display: none; margin-top: 6px; padding: 5px 8px; border-radius: 3px;
     background: #c62828; color: #fff; font-size: 13px; font-weight: 700;
@@ -470,13 +464,6 @@ HTML = """<!DOCTYPE html>
   <div id="alarm" role="alert"></div>
   <div id="stage" class="stagebar"></div>
   <div id="mca" class="meta" style="display:none"></div>
-  <div class="fanctl">
-    <button data-level="quiet">1400 об</button>
-    <button data-level="mid">2600 об</button>
-    <button data-level="high">4250 об</button>
-    <button data-level="auto" class="auto">Авто</button>
-    <span id="fanctl-msg" class="meta"></span>
-  </div>
 </header>
 <div id="cols">
 <main id="list"></main>
@@ -750,25 +737,6 @@ function setState(text, on) {
   document.getElementById("state").textContent = text;
   document.getElementById("dot").className = on ? "dot" : "dot off";
 }
-document.querySelectorAll(".fanctl button").forEach((btn) => {
-  btn.addEventListener("click", async () => {
-    const msgEl = document.getElementById("fanctl-msg");
-    document.querySelectorAll(".fanctl button").forEach((b) => (b.disabled = true));
-    msgEl.textContent = "отправка...";
-    try {
-      const r = await fetch("/api/fan", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ level: btn.dataset.level }),
-      });
-      const j = await r.json();
-      msgEl.textContent = j.ok ? "ок" : "ошибка: " + j.msg;
-    } catch (e) {
-      msgEl.textContent = "ошибка сети";
-    }
-    document.querySelectorAll(".fanctl button").forEach((b) => (b.disabled = false));
-  });
-});
 const es = new EventSource("/events");
 es.onopen = () => setState("канал открыт", true);
 es.onerror = () => {
@@ -1385,6 +1353,101 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+# Журнал для разбора за дни и недели: одна строка в LOG_EVERY секунд, файл на сутки.
+LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+LOG_EVERY = 10
+LOG_COLUMNS = (
+    "time", "stage",
+    "psu_input_w", "bmc_total_w", "gpu_w",
+    "water_in_c", "water_out_c", "air_c", "flow_lpm", "loop_heat_w",
+    "fan_duty_pct", "fan1_rpm", "fan2_rpm", "fan3_rpm", "fan4_rpm",
+    "ambient_c", "cpu_core_max_c", "gpu_core_max_c", "gpu_mem_max_c", "dimm_max_c",
+    "vrm_max_c", "pcie_c", "psu_temp_max_c", "server_fan_avg_rpm",
+)
+
+
+def log_row():
+    """Строка журнала или None, если данных нет. Вызывать, уже держа state_lock.
+
+    Старые значения после обрыва связи не пишутся: ячейка остаётся пустой.
+    """
+    now = time.time()
+    bmc_ok_now = bmc_phase == "live" and now - last_line < 8
+    esp_ok_now = esp_phase == "live" and now - esp_last < 8
+    if not (bmc_ok_now or esp_ok_now):
+        return None
+    row = dict.fromkeys(LOG_COLUMNS, "")
+    row["time"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    if stage_idx is not None:
+        row["stage"] = stage_idx  # 0 выключен ... 7 загрузка ОС и дальше
+    if bmc_ok_now:
+        rows = [r for r in sensors.values() if isinstance(r.get("value"), (int, float))]
+
+        def pick(unit, pattern):
+            return [r["value"] for r in rows
+                    if r.get("unit") == unit and re.fullmatch(pattern, r.get("name", ""))]
+
+        for column, unit, pattern, func in (
+            ("psu_input_w", "W", r"psu \w+ pin", sum),
+            ("bmc_total_w", "W", r"total", max),
+            ("gpu_w", "W", r"p\d+ gpu\d+", sum),
+            ("ambient_c", "C", r"ambient", max),
+            ("cpu_core_max_c", "C", r"p\d+ core\d+", max),
+            ("gpu_core_max_c", "C", r"gpu\d+ core", max),
+            ("gpu_mem_max_c", "C", r"gpu\d+ mem", max),
+            ("dimm_max_c", "C", r"dimm\d+", max),
+            ("vrm_max_c", "C", r"p\d+ (vcs|vdd|vddr|vdn)", max),
+            ("pcie_c", "C", r"pcie", max),
+            ("psu_temp_max_c", "C", r"psu \w+ temp\d", max),
+            ("server_fan_avg_rpm", "rpm", r"fan\d+ \d+", lambda v: sum(v) / len(v)),
+        ):
+            values = pick(unit, pattern)
+            if values:
+                row[column] = round(func(values), 1)
+    if esp_ok_now:
+        for column, name in (
+            ("water_in_c", "Radiator in"), ("water_out_c", "Radiator out"), ("air_c", "Air"),
+            ("flow_lpm", "Flow"), ("fan_duty_pct", "Fan duty"),
+            ("fan1_rpm", "Fan 1"), ("fan2_rpm", "Fan 2"), ("fan3_rpm", "Fan 3"), ("fan4_rpm", "Fan 4"),
+        ):
+            value = (esp_sensors.get("sensor/" + name) or {}).get("value")
+            if isinstance(value, (int, float)) and value == value:  # не NaN
+                row[column] = round(value, 2)
+        t_in, t_out, flow = row["water_in_c"], row["water_out_c"], row["flow_lpm"]
+        if "" not in (t_in, t_out, flow):
+            # вода: 1 л ~ 1 кг, 4180 Дж/(кг*K). Погрешность датчиков сильно влияет на малую разницу.
+            row["loop_heat_w"] = round(flow / 60 * 4180 * (t_in - t_out))
+    return row
+
+
+def log_loop():
+    pending = []  # если файл занят (открыт в Excel), строки ждут здесь
+    complained = False
+    while not stop.wait(LOG_EVERY):
+        with state_lock:
+            row = log_row()
+        if row:
+            pending.append(row)
+        try:
+            os.makedirs(LOG_DIR, exist_ok=True)
+            while pending:
+                day = pending[0]["time"][:10]
+                batch = [r for r in pending if r["time"][:10] == day]
+                path = os.path.join(LOG_DIR, "ac922-%s.csv" % day)
+                with open(path, "a", newline="", encoding="utf-8") as f:
+                    writer = csv.DictWriter(f, fieldnames=LOG_COLUMNS)
+                    if f.tell() == 0:
+                        writer.writeheader()
+                    writer.writerows(batch)
+                del pending[:len(batch)]
+            complained = False
+        except OSError as exc:
+            if not complained:
+                print("log:", exc, file=sys.stderr)
+                complained = True
+            del pending[:-8640]  # не больше суток в памяти
+
+
 def main():
     threading.Thread(target=bmc_loop, daemon=True).start()
     threading.Thread(target=stage_loop, daemon=True).start()
@@ -1393,6 +1456,7 @@ def main():
     threading.Thread(target=publish_status, daemon=True).start()
     threading.Thread(target=taskbar_loop, daemon=True).start()
     server = BoardServer((HOST, PORT), Handler)
+    threading.Thread(target=log_loop, daemon=True).start()
     print(f"http://{HOST}:{PORT}/", flush=True)
     try:
         server.serve_forever()

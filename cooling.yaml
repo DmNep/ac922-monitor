@@ -12,7 +12,12 @@ substitutions:
   fan_t_low: "25"          # °C: до этой температуры вентиляторы на минимуме
   fan_t_high: "40"         # °C: от этой температуры 100%
   fan_duty_min: "25"       # %: минимальная скважность
-  fan_min_rpm: "200"       # ниже этого при скважности >35% считаем, что вентилятор стоит
+  fan_min_rpm: "200"       # ниже этого считаем, что вентилятор стоит
+  fan_t_off: "27"          # °C: вода холоднее: вентиляторы выключаются (только при протоке)
+  fan_t_on: "29"           # °C: вода прогрелась до этой температуры: снова запуск
+  # Стартовый импульс 100%: с 25-30% 4-й вентилятор стенда не стартовал.
+  fan_kick_steps: "2"      # длительность импульса в шагах по 5 с
+  fan_retry_duty: "40"     # %: минимум, если повторные импульсы не помогли
   # true: PWM через транзистор 2N3904 (как в схеме).
   # false: ТОЛЬКО если провод PWM идёт прямо с D18. Ошибка здесь переворачивает управление.
   pwm_inverted: "true"
@@ -54,6 +59,21 @@ globals:
   - id: duty_now
     type: float
     initial_value: "1.0"
+  - id: fans_off            # выключены по холодной воде
+    type: bool
+    initial_value: "false"
+  - id: boot_pending        # после перезагрузки ещё не решено, нужны ли вентиляторы
+    type: bool
+    initial_value: "true"
+  - id: kick_left           # сколько шагов стартового импульса осталось
+    type: int
+    initial_value: "0"
+  - id: stall_steps         # сколько шагов подряд какой-то вентилятор стоит
+    type: int
+    initial_value: "0"
+  - id: stall_kicks         # повторных импульсов с последнего отключения
+    type: int
+    initial_value: "0"
 
 switch:
   - platform: template
@@ -220,6 +240,7 @@ binary_sensor:
 
   - platform: template
     name: "No flow"
+    id: no_flow
     lambda: return id(flow).state < 0.5;
     filters:
       - delayed_on: 10s
@@ -237,10 +258,12 @@ interval:
             else if (t > hottest) hottest = t;
           }
           const float dmin = ${fan_duty_min} / 100.0f;
+          const bool fail = missing || id(sensor_fail).state;
+          const bool manual = !fail && id(manual_mode).state;
           float target;
-          if (missing || id(sensor_fail).state) {
+          if (fail) {
             target = 1.0f;                       // нет данных: максимум
-          } else if (id(manual_mode).state) {
+          } else if (manual) {
             target = id(manual_duty).state / 100.0f;
           } else if (hottest <= ${fan_t_low}) {
             target = dmin;
@@ -249,7 +272,63 @@ interval:
           } else {
             target = dmin + (1.0f - dmin) * (hottest - ${fan_t_low}) / (${fan_t_high} - ${fan_t_low});
           }
-          // вверх сразу, вниз не быстрее 5% за шаг
-          if (target >= id(duty_now)) id(duty_now) = target;
-          else id(duty_now) = fmaxf(target, id(duty_now) - 0.05f);
+
+          bool kick_ended = false;
+          if (fail || manual) {
+            // отключение по температуре действует только в автоматическом режиме
+            id(fans_off) = false;
+            id(kick_left) = 0;
+            id(stall_steps) = 0;
+            if (manual) id(boot_pending) = false;
+          } else {
+            // без протока не выключаем: датчики у радиатора могут не увидеть нагрев у сервера
+            const bool flow_ok = id(flow).state >= 0.5f && !id(no_flow).state;
+            // после перезагрузки ждём порога запуска, как будто вентиляторы уже выключены
+            if (id(boot_pending) && flow_ok) {
+              if (hottest < ${fan_t_on}) id(fans_off) = true;
+              id(boot_pending) = false;
+            }
+            if (!flow_ok || hottest >= ${fan_t_on}) {
+              id(fans_off) = false;
+            } else if (hottest < ${fan_t_off}) {
+              id(fans_off) = true;
+            }                                    // между порогами состояние не меняется
+
+            if (id(fans_off)) {
+              id(kick_left) = 0;
+              id(stall_steps) = 0;
+              id(stall_kicks) = 0;
+              id(duty_now) = 0.0f;
+              id(fan_pwm).set_level(0.0f);
+              return;
+            }
+
+            if (id(duty_now) < 0.01f) {
+              id(kick_left) = ${fan_kick_steps};  // запуск из полной остановки
+            } else if (id(kick_left) > 0) {
+              id(kick_left) -= 1;
+              kick_ended = id(kick_left) == 0;
+            } else {
+              bool stalled = false;
+              for (float r : {id(fan1).state, id(fan2).state, id(fan3).state, id(fan4).state})
+                if (r < ${fan_min_rpm}) stalled = true;
+              id(stall_steps) = stalled ? id(stall_steps) + 1 : 0;
+              if (id(stall_steps) >= 4 && id(stall_kicks) < 3) {
+                id(kick_left) = ${fan_kick_steps};  // стоит 20 с: повторный импульс
+                id(stall_kicks) += 1;
+                id(stall_steps) = 0;
+              }
+            }
+            // три импульса не удержали: держим не ниже fan_retry_duty (там работает Fan fail)
+            if (id(stall_kicks) >= 3) target = fmaxf(target, ${fan_retry_duty} / 100.0f);
+          }
+
+          if (id(kick_left) > 0) {
+            id(duty_now) = 1.0f;
+          } else if (kick_ended || target >= id(duty_now)) {
+            // вверх сразу; после импульса сразу к расчётной скорости
+            id(duty_now) = target;
+          } else {
+            id(duty_now) = fmaxf(target, id(duty_now) - 0.05f);  // вниз не быстрее 5% за шаг
+          }
           id(fan_pwm).set_level(id(duty_now));
