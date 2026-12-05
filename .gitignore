@@ -15,3 +15,5 @@
 !/flow_only.yaml
 !/cooling.yaml
 !/secrets.example.yaml
+# Журналы монитора остаются только на этом компьютере.
+logs/

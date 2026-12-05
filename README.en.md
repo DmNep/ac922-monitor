@@ -135,7 +135,7 @@ Use **only one** power source. On a test rig with a 30-pin expansion board, usin
 **Never apply the barrel jack voltage to the `5V` or `3.3V` pins:** it can destroy the ESP32.
 
 ### How the fans are controlled
-- Control follows the warmer of the radiator inlet and outlet sensors: 25% up to 25 °C, 100% from 40 °C, linear in between. The thresholds are set in `substitutions`.
+- Control follows the warmer of the radiator inlet and outlet sensors: 25% up to 30 °C, 100% from 43 °C, linear in between. The thresholds are set in `substitutions`.
 - **Switch-off:** if the warmer of these two sensors reads below 27 °C and there is flow, the fans turn off. They start again at 29 °C. After a board reboot they wait for 29 °C too: once readings and flow are present and the water is colder, the fans turn off. Without flow (`No flow`, or under 0.5 L/min) they are not turned off. A radiator cannot cool the water below room air temperature.
 - **Restart from a stop:** 100% for about 10 seconds first, then the temperature-based speed. If in automatic mode any fan stays stopped for about 20 seconds, the kick is repeated, at most three times until the next switch-off. After that the speed does not go below 40%.
 - Speed goes up immediately and comes down by no more than 5% every 5 seconds (except on switch-off and at the end of a kick).
