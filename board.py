@@ -450,6 +450,27 @@ HTML = """<!DOCTYPE html>
     display: none; position: fixed; inset: 0; z-index: 10; pointer-events: none;
     background: rgba(255, 0, 0, 0.28); box-shadow: inset 0 0 0 8px #ff2020;
   }
+  #power { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
+  #power button, #ask button {
+    font: inherit; padding: 3px 8px; border-radius: 3px; cursor: pointer;
+    background: #1a1a1a; color: #d8d8d8; border: 1px solid #3a3a3a;
+  }
+  #power button:disabled, #ask button:disabled { color: #666; cursor: default; }
+  #pwr-up { color: #3ddc84; border-color: #1f4330; }
+  #power button.danger, #ask-go.danger { color: #ff7b7b; border-color: #6a2424; }
+  #pwr-note { color: #8a8a8a; }
+  #ask {
+    position: fixed; inset: 0; z-index: 20;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(0, 0, 0, 0.55);
+  }
+  #ask[hidden] { display: none; }
+  .ask-box {
+    width: min(360px, calc(100% - 24px));
+    background: #1c1c1c; border: 1px solid #3a3a3a; border-radius: 4px;
+    padding: 12px;
+  }
+  #ask-text { margin: 0 0 10px; font-size: 12px; line-height: 1.35; }
   body.alarm #alarm { display: block; }
   /* одна вспышка в секунду: чаще небезопасно для людей со светочувствительностью */
   body.alarm #flash { display: block; animation: flash 1s steps(1, end) infinite; }
@@ -464,7 +485,20 @@ HTML = """<!DOCTYPE html>
   <div id="alarm" role="alert"></div>
   <div id="stage" class="stagebar"></div>
   <div id="mca" class="meta" style="display:none"></div>
+  <div id="power">
+    <button type="button" id="pwr-up" data-act="up">Power up</button>
+    <button type="button" id="pwr-off" class="danger" data-act="off">Power off</button>
+    <button type="button" id="pwr-reset" class="danger" data-act="reset">Reset</button>
+    <span id="pwr-note"></span>
+  </div>
 </header>
+<div id="ask" hidden>
+  <div class="ask-box" role="dialog" aria-modal="true" aria-labelledby="ask-text">
+    <p id="ask-text"></p>
+    <button type="button" id="ask-go">Продолжить</button>
+    <button type="button" id="ask-no">Отмена</button>
+  </div>
+</div>
 <div id="cols">
 <main id="list"></main>
 <div id="side">
@@ -674,7 +708,75 @@ function applyEsp(list, phase, loss) {
     }
   }
   paintLoss(loss);
+  const flow = rows.find(s => s.id === "sensor/Flow");
+  flowLpm = flow && flow.value != null && !Number.isNaN(Number(flow.value)) ? Number(flow.value) : null;
 }
+let flowLpm = null;
+const FLOW_MIN = 1.9; // л/мин, нижняя граница 0,5 галлона в минуту
+let askTimer = null;
+let askAct = "";
+let powerBusy = false;
+function askText(act) {
+  if (act === "off") return "Выключить хост AC922. Система остановится.";
+  if (act === "reset") return "Перезагрузить хост AC922 через BMC. Монитор и сама BMC останутся работать.";
+  const flow = flowLpm == null ? "расход неизвестен" : "расход " + flowLpm.toFixed(2) + " л/мин";
+  let text = "Включить хост AC922. " + flow + ".";
+  if (flowLpm == null || flowLpm < FLOW_MIN) text += " Поток воды ниже рабочего.";
+  return text;
+}
+function closeAsk() {
+  if (askTimer) clearTimeout(askTimer);
+  askTimer = null;
+  askAct = "";
+  document.getElementById("ask").hidden = true;
+}
+function openAsk(act) {
+  if (powerBusy) return;
+  askAct = act;
+  document.getElementById("ask-text").textContent = askText(act);
+  const go = document.getElementById("ask-go");
+  go.className = act === "up" ? "" : "danger";
+  go.disabled = act !== "up";
+  document.getElementById("ask").hidden = false;
+  document.getElementById("ask-no").focus();
+  if (act !== "up") askTimer = setTimeout(() => { go.disabled = false; }, 1000);
+}
+async function sendPower(act) {
+  powerBusy = true;
+  document.querySelectorAll("#power button").forEach(b => { b.disabled = true; });
+  const note = document.getElementById("pwr-note");
+  note.textContent = "команда уходит…";
+  try {
+    const r = await fetch("/api/power", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: act })
+    });
+    const j = await r.json();
+    note.textContent = j.ok ? "команда принята" : (j.msg || "не вышло");
+  } catch (e) {
+    note.textContent = "нет связи со страницей";
+  }
+  powerBusy = false;
+  document.querySelectorAll("#power button").forEach(b => { b.disabled = false; });
+}
+document.getElementById("power").addEventListener("click", (ev) => {
+  const act = ev.target.getAttribute && ev.target.getAttribute("data-act");
+  if (act) openAsk(act);
+});
+document.getElementById("ask-no").addEventListener("click", closeAsk);
+document.getElementById("ask").addEventListener("click", (ev) => {
+  if (ev.target.id === "ask") closeAsk();
+});
+document.getElementById("ask-go").addEventListener("click", () => {
+  const act = askAct;
+  if (!act || document.getElementById("ask-go").disabled) return;
+  closeAsk();
+  sendPower(act);
+});
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape" && !document.getElementById("ask").hidden) closeAsk();
+});
 let stageKey = "";
 function applyStage(stage) {
   if (!stage || !stage.labels) return;
@@ -794,6 +896,47 @@ for d in /sys/class/hwmon/hwmon*; do
 done
 echo "ERR: max31785a not found"
 """
+
+
+# Хост AC922, не BMC и не эта страница. Проверено чтением свойства, без переключения.
+POWER_TRANSITION = {
+    "up": "xyz.openbmc_project.State.Host.Transition.On",
+    "off": "xyz.openbmc_project.State.Host.Transition.Off",
+    "reset": "xyz.openbmc_project.State.Host.Transition.Reboot",
+}
+power_busy = threading.Lock()
+
+
+def apply_power(action):
+    target = POWER_TRANSITION.get(action)
+    if not target:
+        return False, "неизвестная команда"
+    if not power_busy.acquire(blocking=False):
+        return False, "команда уже выполняется"
+    script = (
+        "busctl set-property xyz.openbmc_project.State.Host "
+        "/xyz/openbmc_project/state/host0 "
+        "xyz.openbmc_project.State.Host RequestedHostTransition s %s "
+        "&& echo OK\n" % target
+    )
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", SSH_HOST, "sh", "-s"],
+            input=script.encode("utf-8"),
+            capture_output=True,
+            timeout=20,
+            creationflags=flags,
+        )
+        out = proc.stdout.decode("utf-8", "replace")
+        err = proc.stderr.decode("utf-8", "replace").strip()
+    except Exception as exc:
+        return False, str(exc)
+    finally:
+        power_busy.release()
+    if "OK" in out.splitlines():
+        return True, "ok"
+    return False, (err or out.strip() or "нет ответа")[:300]
 
 
 def apply_fan_level(level):
@@ -1287,7 +1430,7 @@ class Handler(BaseHTTPRequestHandler):
         return
 
     def do_POST(self):
-        if self.path != "/api/fan":
+        if self.path not in ("/api/fan", "/api/power"):
             self.send_error(404)
             return
         # Команду принимаем только от своей страницы. Чужой сайт не может послать
@@ -1305,7 +1448,10 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(raw or b"{}")
         except json.JSONDecodeError:
             body = {}
-        ok, msg = apply_fan_level(str(body.get("level") or ""))
+        if self.path == "/api/power":
+            ok, msg = apply_power(str(body.get("action") or ""))
+        else:
+            ok, msg = apply_fan_level(str(body.get("level") or ""))
         resp = json.dumps({"ok": ok, "msg": msg}).encode("utf-8")
         self.send_response(200 if ok else 400)
         self.send_header("Content-Type", "application/json; charset=utf-8")
