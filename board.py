@@ -831,13 +831,24 @@ function applyAlarm(list) {
     clearInterval(alarmTimer);
     alarmTimer = null;
     document.title = TITLE_OK;
-    setIcon("#3ddc84");
+    applyStatus(stateOn);
   }
 }
-setIcon("#3ddc84");
+// Единая точка статуса: точка на странице и фавиконка всегда одного цвета.
+let stateOn = true;
+function applyStatus(on) {
+  stateOn = on;
+  if (alarmTimer === null) setIcon(on ? "#3ddc84" : "#e35d5d");
+}
 function setState(text, on) {
   document.getElementById("state").textContent = text;
   document.getElementById("dot").className = on ? "dot" : "dot off";
+  applyStatus(on);
+}
+function setStatus(text) {
+  document.getElementById("state").textContent = text;
+  document.getElementById("dot").className = "dot";
+  applyStatus(true);
 }
 const es = new EventSource("/events");
 es.onopen = () => setState("канал открыт", true);
@@ -849,7 +860,7 @@ es.onmessage = (ev) => {
   if (msg.t === "status") {
     if (msg.phase === "connecting" || (msg.ok && sensors.size === 0)) setState("читаю датчики", true);
     else if (!msg.ok) setState("нет связи с BMC", false);
-    else document.getElementById("dot").className = "dot";
+    else setStatus("в эфире");
     return;
   }
   if (msg.esp || msg.espLoss !== undefined) applyEsp(msg.esp || [], msg.espPhase || "live", msg.espLoss);
@@ -866,8 +877,7 @@ es.onmessage = (ev) => {
   if (msg.phase === "down" || msg.ok === false) setState("нет связи с BMC", false);
   else if (msg.phase === "connecting" && sum.n === 0) setState("читаю датчики", true);
   else {
-    document.getElementById("state").textContent = "в эфире · " + bits.join(" · ");
-    document.getElementById("dot").className = "dot";
+    setStatus("в эфире · " + bits.join(" · "));
   }
 };
 </script>
