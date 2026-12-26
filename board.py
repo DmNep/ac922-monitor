@@ -408,6 +408,8 @@ HTML = """<!DOCTYPE html>
   .meta { color: #8a8a8a; }
   .dot { color: #3ddc84; }
   .dot.off { color: #e35d5d; }
+  .dot.alarm { color: #ff2020; animation: dotblink 1s steps(1, end) infinite; }
+  @keyframes dotblink { 0% { opacity: 1; } 50% { opacity: 0.15; } }
   #cols { display: flex; align-items: flex-start; gap: 16px; }
   main, aside {
     display: grid;
@@ -823,7 +825,6 @@ function blinkTab() {
 function applyAlarm(list) {
   const on = list.length > 0;
   document.body.classList.toggle("alarm", on);
-  document.getElementById("alarm").textContent = on ? "АВАРИЯ ПО ТЕМПЕРАТУРЕ: " + list.join(" · ") : "";
   if (on && alarmTimer === null) {
     blinkTab();
     alarmTimer = setInterval(blinkTab, 1000);
@@ -834,20 +835,33 @@ function applyAlarm(list) {
     applyStatus(stateOn);
   }
 }
-// Единая точка статуса: точка на странице и фавиконка всегда одного цвета.
+let headerAlarm = [];
+function applyHeaderAlarm(list) {
+  headerAlarm = list || [];
+  const el = document.getElementById("alarm");
+  el.style.display = headerAlarm.length ? "block" : "none";
+  el.textContent = headerAlarm.length ? "АВАРИЯ: " + headerAlarm.join(" · ") : "";
+  paintDot();
+}
+// Точка в шапке: нет связи — ровный красный, авария — мигающий красный, иначе зелёный.
 let stateOn = true;
+function paintDot() {
+  const el = document.getElementById("dot");
+  if (!stateOn) el.className = "dot off";
+  else if (headerAlarm.length) el.className = "dot alarm";
+  else el.className = "dot";
+}
 function applyStatus(on) {
   stateOn = on;
+  paintDot();
   if (alarmTimer === null) setIcon(on ? "#3ddc84" : "#e35d5d");
 }
 function setState(text, on) {
   document.getElementById("state").textContent = text;
-  document.getElementById("dot").className = on ? "dot" : "dot off";
   applyStatus(on);
 }
 function setStatus(text) {
   document.getElementById("state").textContent = text;
-  document.getElementById("dot").className = "dot";
   applyStatus(true);
 }
 const es = new EventSource("/events");
@@ -865,7 +879,8 @@ es.onmessage = (ev) => {
   }
   if (msg.esp || msg.espLoss !== undefined) applyEsp(msg.esp || [], msg.espPhase || "live", msg.espLoss);
   applyStage(msg.stage);
-  if (msg.alarm) applyAlarm(msg.alarm);
+  if (msg.alarm) applyHeaderAlarm(msg.alarm);
+  if (msg.tempAlarm) applyAlarm(msg.tempAlarm);
   if (msg.t !== "snap" && msg.t !== "frame") return;
   if (!msg.s) return;
   sensors = new Map(msg.s.map(s => [s.id, s]));
@@ -1011,6 +1026,78 @@ ESP_ORDER = {name: i for i, name in enumerate((
 PING_WINDOW = 20
 
 
+# Вход ниже этого уже не сеть, а пропавшее питание. Живой блок на стенде около 210 В.
+PSU_VIN_DEAD = 90
+PSU_VIN_LIVE = 150
+# Мощность почти ноль при включённом хосте, пока второй блок тянет нагрузку.
+PSU_PIN_DEAD = 20
+PSU_PIN_LIVE = 50
+psu_seen = set()
+
+
+def is_fan_row(row):
+    if row.get("g") == "fan_tach" or row.get("unit") == "rpm":
+        return True
+    name = row.get("name") or ""
+    return name.startswith("Вент.") or name == "ШИМ вент."
+
+
+def mark_psu_rows():
+    """Пометить пропавший блок. Вызывать, уже держа state_lock."""
+    by = {}
+    for row in sensors.values():
+        parts = str(row.get("id") or "").split("/")
+        if len(parts) != 3 or parts[0] != "psu":
+            continue
+        by.setdefault(parts[1], {})[parts[2]] = row
+        psu_seen.add(parts[1])
+    host_on = stage_idx not in (None, 0)
+    for addr, fields in by.items():
+        vin = fields.get("vin")
+        pin = fields.get("pin")
+        others = [a for a in by if a != addr]
+        other = by[others[0]] if others else {}
+        other_vin = (other.get("vin") or {}).get("value")
+        other_pin = (other.get("pin") or {}).get("value")
+        vin_dead = vin is not None and isinstance(vin.get("value"), (int, float)) and vin["value"] < PSU_VIN_DEAD
+        other_vin_live = isinstance(other_vin, (int, float)) and other_vin >= PSU_VIN_LIVE
+        if vin_dead and (other_vin_live or not others):
+            vin["st"] = "crit"
+        pin_dead = pin is not None and isinstance(pin.get("value"), (int, float)) and pin["value"] < PSU_PIN_DEAD
+        other_loaded = isinstance(other_pin, (int, float)) and other_pin >= PSU_PIN_LIVE
+        if host_on and pin_dead and other_loaded:
+            pin["st"] = "crit"
+
+
+def header_alarms():
+    """Аварии для шапки. Вентиляторы не входят: их датчик шумит, а при выключенном хосте они стоят.
+
+    Вызывать, уже держа state_lock.
+    """
+    mark_psu_rows()
+    found = []
+    for row in list(sensors.values()) + list(esp_sensors.values()):
+        if row.get("st") != "crit" or is_fan_row(row):
+            continue
+        name = row.get("name") or row.get("id") or "?"
+        value = row.get("value")
+        unit = row.get("unit") or ""
+        if isinstance(value, (int, float)):
+            found.append("%s %s%s" % (name, value, (" " + unit) if unit else ""))
+        else:
+            found.append(name)
+    present = set()
+    for row in sensors.values():
+        parts = str(row.get("id") or "").split("/")
+        if len(parts) == 3 and parts[0] == "psu":
+            present.add(parts[1])
+    for addr in sorted(psu_seen - present):
+        found.append("psu %s пропал" % addr[-2:])
+    if TEST_ALARM:
+        found.append("УЧЕБНАЯ ТРЕВОГА (проверка)")
+    return sorted(found)
+
+
 def temp_alarms():
     """Температуры в аварии. Вызывать, уже держа state_lock.
 
@@ -1109,7 +1196,8 @@ def frame_payload():
             "esp": [row for row in esp_sensors.values() if row["name"] != "Объём"],
             "espPhase": esp_now,
             "espLoss": loss,
-            "alarm": temp_alarms(),
+            "alarm": header_alarms(),
+            "tempAlarm": temp_alarms(),
             "stage": {"idx": stage_idx, "labels": STAGE_LABELS, "mca": stage_mca},
         },
         separators=(",", ":"),
